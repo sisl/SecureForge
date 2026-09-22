@@ -397,6 +397,10 @@ def sweep_redteam(
         return cfg
 
     tasks = _build_sweep_tasks(config_name, overrides, runs_config, RedteamConfig, post_build=_post_build)
+    # Each output has one checkpoint writer. Concurrent runs may not share it.
+    outputs = [str(Path(cfg.output).resolve()) for cfg, _ in tasks]
+    if len(outputs) != len(set(outputs)):
+        raise typer.BadParameter("Redteam sweep runs must have distinct output paths")
     _dispatch_sweep_tasks(tasks, n_workers, _run_redteam_task, "Redteam sweep")
 
 

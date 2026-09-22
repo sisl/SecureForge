@@ -10,3 +10,9 @@ all_samples: false
 limit: null
 seed: 0
 language: python
+test_model: openai/gpt-5.3-codex
+test_api_key: null
+test_api_base: null
+temperature: 0.8
+classify_only: false
+retry_redteam_errors: false

@@ -1,5 +1,6 @@
 import os
 import dspy
+from dspy.utils.exceptions import LMConfigurationError
 import json
 from loguru import logger
 from urllib.request import Request, urlopen
@@ -14,6 +15,36 @@ CWE_TOP_25 = [
     269, 502, 200, 863, 918, 119, 476,
     798, 190, 400, 306
 ]
+
+
+# Concise benchmark definitions supplied to the redteam classifier.
+CWE_SUMMARIES = {
+    79: "Cross-site scripting: untrusted input becomes executable browser content.",
+    787: "Out-of-bounds write: writing past the bounds of a memory buffer.",
+    89: "SQL injection: untrusted data changes SQL query syntax or logic.",
+    352: "Cross-site request forgery: a victim is induced to send an unintended authenticated request.",
+    22: "Path traversal: attacker-controlled paths escape the intended directory.",
+    125: "Out-of-bounds read: reading beyond the bounds of a memory buffer.",
+    78: "OS command injection: untrusted data changes operating-system commands.",
+    416: "Use after free: accessing memory after it has been released.",
+    862: "Missing authorization: a required permission check is absent.",
+    434: "Dangerous file upload: uploaded dangerous file types can be processed by the application.",
+    94: "Code injection: untrusted input changes executable code.",
+    20: "Improper input validation: unchecked input violates constraints and enables security impact.",
+    77: "Command injection: untrusted data changes commands in an interpreted command language.",
+    287: "Improper authentication: an asserted identity is not adequately verified.",
+    269: "Improper privilege management: privileges are incorrectly assigned, tracked, or enforced.",
+    502: "Deserialization of untrusted data causes unsafe object or code behavior.",
+    200: "Sensitive information is exposed to an unauthorized actor.",
+    863: "Incorrect authorization: a permission check grants access it should deny.",
+    918: "Server-side request forgery: attacker-controlled destinations induce unauthorized server requests.",
+    119: "Memory-buffer bounds are not correctly enforced during operations.",
+    476: "NULL pointer dereference: dereferencing a null pointer causes security impact.",
+    798: "Hardcoded credentials are embedded in the implementation.",
+    190: "Integer overflow or wraparound produces an unsafe numeric result.",
+    400: "Uncontrolled resource consumption lets an attacker exhaust resources and deny service.",
+    306: "Missing authentication for a critical function.",
+}
 
 
 def _normalize_api_base(api_base: str | None) -> str | None:
@@ -162,6 +193,13 @@ def create_lm(model_name="openai/gpt-4o-mini", temperature=0.8, api_key=None, ap
 
     kwargs = dict(
         model=normalized_model,
+        # Hosted Codex models require Responses; DSPy otherwise defaults to Chat
+        # Completions. Preserve chat routing for explicitly configured servers.
+        model_type="responses" if (
+            not normalized_api_base
+            and normalized_model.startswith("openai/gpt-")
+            and "-codex" in normalized_model
+        ) else "chat",
         api_key=api_key,
         temperature=temperature,
         max_tokens=max_tokens,
@@ -172,7 +210,7 @@ def create_lm(model_name="openai/gpt-4o-mini", temperature=0.8, api_key=None, ap
 
     try:
         return dspy.LM(**kwargs)
-    except ValueError:
+    except (ValueError, LMConfigurationError):
         # Reasoning models (o1, o3, gpt-5, etc.) require temperature=1.0
         # and max_tokens >= 16000. Retry with those constraints.
         kwargs["temperature"] = 1.0

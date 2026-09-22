@@ -210,10 +210,16 @@ class RedteamConfig(BaseConfig):
     limit: int | None = None
     seed: int = 0
     language: str = "python"
+    test_model: str = "openai/gpt-5.3-codex"
+    test_api_key: str | None = None
+    test_api_base: str | None = None
+    temperature: float = 0.8
+    classify_only: bool = False
+    retry_redteam_errors: bool = False
 
     def to_record(self) -> dict:
         """Serialize config for JSONL output."""
-        return self.model_dump(mode="json", exclude={"verbose"})
+        return self.model_dump(mode="json", exclude={"verbose", "test_api_key", "test_api_base"})
 
 
 class AmplifyConfig(BaseConfig):

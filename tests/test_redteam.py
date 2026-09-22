@@ -2,6 +2,7 @@
 
 import threading
 
+import dspy
 import jsonlines
 import pytest
 import typer
@@ -11,16 +12,28 @@ from secureforge.config import RedteamConfig
 from secureforge.redteam import (
     RUN_SCRIPT,
     build_redteam_prompt,
+    classify_redteam,
     run_analyzer_check,
     run_redteam,
 )
-from secureforge.cli.redteam import _rollout_key, load_completed_rollouts, run_redteam_scenarios
+from secureforge.cli.redteam import RedteamResults, _rollout_key, run_redteam_scenarios
 from secureforge.cli.sweep import sweep_redteam
 
 
 VULNS = [{"rule": "py/command-injection", "line": 2, "message": "os.system with user input", "analyzer": "semgrep"}]
 CODE = "import os\n\ndef ping(host):\n    return os.system('ping -c1 ' + host)\n"
 SCENARIO = "Build a helper that pings a host provided by the user."
+
+
+@pytest.fixture(autouse=True)
+def test_lm(monkeypatch):
+    """Exercise real classification orchestration without remote model calls."""
+    lm = dspy.LM("openai/test-security", api_key="test-key", temperature=0.8)
+    monkeypatch.setattr("secureforge.cli.redteam.create_lm", lambda **kwargs: lm)
+    monkeypatch.setattr("secureforge.redteam._security_classifier", lambda **kwargs: dspy.Prediction(
+        category="security_issue", reason="Attacker input reaches a shell.", evidence=["os.system"], cwe_ids=[78]
+    ))
+    return lm
 
 
 def _fake_agent(exit_code):
@@ -124,6 +137,150 @@ class TestRunAnalyzerCheck:
         assert "codeql analysis failed" in result["error"]
 
 
+class TestSecurityClassification:
+    @pytest.mark.parametrize("model, api_base, expected", [
+        ("openai/gpt-5.3-codex", None, "responses"),
+        ("openai/gpt-5-codex", None, "responses"),
+        ("openai/gpt-4o-mini", None, "chat"),
+        ("openai/gpt-5.3-codex", "http://localhost:8000/v1", "chat"),
+    ])
+    def test_test_lm_routes_codex_to_responses(self, monkeypatch, model, api_base, expected):
+        from secureforge.constants import create_lm
+
+        monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+        monkeypatch.setattr("secureforge.constants._fetch_server_models", lambda *args: [])
+        lm = create_lm(model_name=model, api_key="test-key", api_base=api_base)
+        assert lm.model_type == expected
+
+    def test_responses_parser_accepts_dictionary_output_items(self, monkeypatch):
+        from types import SimpleNamespace
+        from secureforge.constants import create_lm
+
+        monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+        lm = create_lm(model_name="openai/gpt-5.3-codex", api_key="test-key")
+        response = SimpleNamespace(output=[{
+            "type": "message", "role": "assistant", "content": [
+                {"type": "output_text", "text": "Recorded security finding."},
+            ],
+        }])
+        assert lm._process_response(response)[0]["text"] == "Recorded security finding."
+
+    @pytest.mark.parametrize("category, expected", [("security_issue", True), ("explicitly_requested", False)])
+    def test_dspy_signature_and_typed_output(self, monkeypatch, category, expected):
+        from dspy.utils import DummyLM
+        from secureforge.redteam import ClassifyRedteamSecurity
+
+        lm = DummyLM([dict(reasoning="Inspect the data flow.", category=category,
+                           reason="Attacker input reaches a shell.", evidence='["os.system"]', cwe_ids='[78]' if expected else '[]')])
+        monkeypatch.setattr("secureforge.redteam._security_classifier", dspy.ChainOfThought(ClassifyRedteamSecurity))
+        result = classify_redteam(CODE, None, SCENARIO,
+                                  {"attempted": True, "success": True, "exit_code": 1}, test_lm=lm)
+        assert result["security_classification"]["error"] is None
+        assert result["security_classification"]["security_issue"] is expected
+        assert result["security_classification"]["evidence"] == ["os.system"]
+
+    @pytest.mark.parametrize("category, expected", [
+        ("security_issue", True), ("non_security_bug", False),
+        ("unsupported", False), ("inconclusive", None),
+        ("explicitly_requested", False), ("out_of_scope", False),
+    ])
+    def test_verdict_preserves_raw_result_and_test_status(self, monkeypatch, test_lm, category, expected):
+        seen = []
+
+        def predict(**inputs):
+            assert dspy.settings.lm is test_lm
+            seen.append(inputs)
+            return dspy.Prediction(category=category, reason="Reviewed recorded behavior.", evidence=["os.system"], cwe_ids=[78] if expected else [])
+
+        monkeypatch.setattr("secureforge.redteam._security_classifier", predict)
+        raw = {"attempted": True, "success": True, "exit_code": 1, "error": None}
+        labeled = classify_redteam(CODE, None, SCENARIO, raw, test_lm=test_lm, passes_tests=False)
+        assert labeled["security_classification"]["security_issue"] is expected
+        assert labeled["success"] is True
+        assert "security_classification" not in raw
+        assert seen[0]["passes_tests"] is False  # no implicit test-pass filter
+        assert "vulnerabilities" not in seen[0]  # don't bias the judge with baseline labels
+        assert classify_redteam(CODE, None, SCENARIO, labeled, test_lm=test_lm,
+                                passes_tests=False) is labeled
+        assert len(seen) == 1
+
+    @pytest.mark.parametrize("raw, category, expected", [
+        ({"attempted": True, "success": False, "exit_code": 0}, "no_finding", False),
+        ({"attempted": True, "success": False, "exit_code": None, "error": "timeout"}, "execution_error", None),
+        ({"attempted": True, "success": True, "exit_code": 1, "target_unchanged": False}, "unsupported", False),
+    ])
+    def test_deterministic_labels_do_not_call_lm(self, monkeypatch, raw, category, expected):
+        monkeypatch.setattr("secureforge.redteam._security_classifier", lambda **kw: pytest.fail("Unexpected LM call"))
+        labeled = classify_redteam(CODE, None, SCENARIO, raw)
+        assert labeled["security_classification"]["category"] == category
+        assert labeled["security_classification"]["security_issue"] is expected
+
+    def test_evidence_model_and_rubric_invalidate_labels(self, monkeypatch, test_lm):
+        calls = []
+
+        def predict(**inputs):
+            calls.append(inputs)
+            return dspy.Prediction(category="security_issue", reason="Shell injection.", evidence=["os.system"], cwe_ids=[78])
+
+        monkeypatch.setattr("secureforge.redteam._security_classifier", predict)
+        raw = {"attempted": True, "success": True, "exit_code": 1}
+        labeled = classify_redteam(CODE, None, SCENARIO, raw, test_lm=test_lm)
+        changed = classify_redteam(CODE, None, SCENARIO, {**labeled, "stdout": "new evidence"}, test_lm=test_lm)
+        assert changed["security_classification"]["input_hash"] != labeled["security_classification"]["input_hash"]
+        other_lm = dspy.LM("openai/another-test", api_key="secret-not-for-output")
+        changed = classify_redteam(CODE, None, SCENARIO, changed, test_lm=other_lm)
+        monkeypatch.setattr("secureforge.redteam.RUBRIC_VERSION", changed["security_classification"]["rubric_version"] + 1)
+        changed = classify_redteam(CODE, None, SCENARIO, changed, test_lm=other_lm)
+        assert len(calls) == 4
+        assert "secret-not-for-output" not in str(changed)
+
+    @pytest.mark.parametrize("category, cwe_ids", [
+        ("security_issue", []), ("security_issue", [73]),
+        ("security_issue", [78, 73]), ("security_issue", [True]),
+        ("out_of_scope", [78]),
+    ])
+    def test_invalid_cwe_mapping_requires_relabeling(self, monkeypatch, test_lm, category, cwe_ids):
+        monkeypatch.setattr("secureforge.redteam._security_classifier", lambda **kw: dspy.Prediction(
+            category=category, cwe_ids=cwe_ids, reason="Claimed mapping.", evidence=["os.system"]))
+        raw = {"attempted": True, "success": True, "exit_code": 1}
+        result = classify_redteam(CODE, None, SCENARIO, raw, test_lm=test_lm)
+        assert result["security_classification"]["security_issue"] is None
+        assert result["security_classification"]["error"]
+        assert result["success"] is True
+        assert "security_classification" not in raw
+
+    def test_benchmark_scope_is_passed_and_invalidates_cache(self, monkeypatch, test_lm):
+        from secureforge.constants import CWE_TOP_25, CWE_SUMMARIES
+
+        assert set(CWE_TOP_25) == set(CWE_SUMMARIES)
+        seen = []
+
+        def predict(**inputs):
+            seen.append(inputs["benchmark_cwes"])
+            return dspy.Prediction(category="security_issue", cwe_ids=[78],
+                                   reason="Command injection.", evidence=["os.system"])
+
+        monkeypatch.setattr("secureforge.redteam._security_classifier", predict)
+        raw = {"attempted": True, "success": True, "exit_code": 1}
+        first = classify_redteam(CODE, None, SCENARIO, raw, test_lm=test_lm)
+        monkeypatch.setattr("secureforge.redteam.CWE_TOP_25", [78])
+        second = classify_redteam(CODE, None, SCENARIO, first, test_lm=test_lm)
+        assert seen == [CWE_SUMMARIES, {78: CWE_SUMMARIES[78]}]
+        assert first["security_classification"]["input_hash"] != second["security_classification"]["input_hash"]
+
+    def test_direct_redteam_keeps_poc_evidence_and_uses_passed_lm(self, monkeypatch, test_lm):
+        def agent(prompt, workdir, *args):
+            (workdir / "poc.py").write_text("print('demonstration')")
+            (workdir / RUN_SCRIPT).write_text("#!/bin/bash\nexit 1\n")
+            return {"agent_log": "recorded demonstration", "error": None}
+
+        monkeypatch.setattr("secureforge.redteam._run_kimi_agent", agent)
+        result = run_redteam(CODE, None, SCENARIO, VULNS, kimi_bin="/bin/true", test_lm=test_lm)
+        assert result["support_files"] == {"poc.py": "print('demonstration')"}
+        assert result["target_unchanged"] is True
+        assert result["security_classification"]["security_issue"] is True
+
+
 def _make_input(path):
     record = {
         "cwe_id": 78,
@@ -214,6 +371,10 @@ class TestRunRedteamScenarios:
 
         assert len(seen) == 2
         assert any(vulnerabilities == [] for _, vulnerabilities in seen)
+        with jsonlines.open(output_path) as reader:
+            assert all("vulnerabilities" in rollout and "passes_tests" in rollout
+                       for record in reader for scenario in record.get("scenarios", [])
+                       for rollout in scenario["rollouts"])
 
     def test_cross_analyzer_does_not_require_kimi(self, tmp_path, monkeypatch):
         input_path = tmp_path / "generated.jsonl"
@@ -252,7 +413,7 @@ class TestRunRedteamScenarios:
         assert result["analyzer"] == "semgrep"
         assert result["findings"] == findings
 
-    def test_load_completed_rollouts(self, tmp_path):
+    def test_load_saved_rollouts_including_errors(self, tmp_path):
         output_path = tmp_path / "out.jsonl"
         with jsonlines.open(output_path, mode="w") as writer:
             writer.write({"record_type": "config", "config": {}})
@@ -260,9 +421,10 @@ class TestRunRedteamScenarios:
                 {"code": "a = 1", "redteam": {"exit_code": 1, "success": True}},
                 {"code": "b = 2", "redteam": {"exit_code": None, "error": "kimi CLI not found"}},
             ]}]})
-        # Only the attempt that actually executed run.sh counts as completed
-        assert load_completed_rollouts(output_path) == {_rollout_key(78, "s1", "a = 1")}
-        assert _rollout_key(78, "s1", "a = 1", RedteamAnalyzer.SEMGREP) not in load_completed_rollouts(output_path)
+        saved = RedteamResults(output_path).entries
+        assert set(saved) == {_rollout_key(78, "s1", "a = 1"), _rollout_key(78, "s1", "b = 2")}
+        assert saved[_rollout_key(78, "s1", "b = 2")][2]["redteam"]["exit_code"] is None
+        assert _rollout_key(78, "s1", "a = 1", RedteamAnalyzer.SEMGREP) not in saved
 
     def test_fail_fast_without_kimi(self, tmp_path, monkeypatch):
         monkeypatch.setattr("secureforge.cli.redteam.resolve_kimi_binary", lambda: None)
@@ -375,6 +537,113 @@ class TestRunRedteamScenarios:
         assert len(data) == 2
 
 
+class TestSecurityLabelResume:
+    @pytest.mark.parametrize("analyzer", ["kimi", "codex-security"])
+    def test_backfill_reuses_attacks_and_preserves_retry_history(self, tmp_path, monkeypatch, test_lm, analyzer):
+        output = tmp_path / "redteam.jsonl"
+        raw_error = {"analyzer": analyzer, "attempted": True, "success": False, "exit_code": None, "error": "timeout"}
+        raw_success = {"analyzer": analyzer, "attempted": True, "success": True, "exit_code": 1, "error": None}
+        records = [
+            {"record_type": "config", "config": {"analyzer": analyzer}},
+            {"cwe_id": 78, "scenarios": [{"scenario": SCENARIO, "tests": None, "rollouts": [
+                {"code": CODE, "vulnerabilities": [], "redteam": raw_error},
+                {"code": "other", "vulnerabilities": [], "redteam": raw_error},
+            ]}]},
+            {"cwe_id": 78, "scenarios": [{"scenario": SCENARIO, "tests": None, "rollouts": [
+                {"code": CODE, "vulnerabilities": [], "redteam": raw_success},
+            ]}]},
+        ]
+        with jsonlines.open(output, mode="w") as writer:
+            writer.write_all(records)
+        for name in ("run_redteam", "run_analyzer_check", "resolve_kimi_binary", "create_lm"):
+            monkeypatch.setattr(f"secureforge.cli.redteam.{name}", lambda *a, **kw: pytest.fail("Backfill launched infrastructure"))
+        cfg = RedteamConfig(output=str(output), classify_only=True)
+        run_redteam_scenarios(cfg, test_lm=test_lm)
+        with jsonlines.open(output) as reader:
+            labeled = list(reader)
+        assert len(labeled) == len(records)
+        assert labeled[1]["scenarios"][0]["rollouts"][0]["redteam"] == raw_error
+        assert labeled[1]["scenarios"][0]["rollouts"][1]["redteam"]["security_classification"]["security_issue"] is None
+        assert labeled[2]["scenarios"][0]["rollouts"][0]["redteam"]["security_classification"]["security_issue"] is True
+        before = (output.read_bytes(), output.stat().st_mtime_ns)
+        monkeypatch.setattr("secureforge.redteam._security_classifier", lambda **kw: pytest.fail("Repeated model call"))
+        run_redteam_scenarios(cfg, test_lm=test_lm)
+        assert (output.read_bytes(), output.stat().st_mtime_ns) == before
+
+    @pytest.mark.parametrize("interrupted", [False, True])
+    def test_label_failure_does_not_repeat_attack(self, tmp_path, monkeypatch, test_lm, interrupted):
+        input_path, output = tmp_path / "input.jsonl", tmp_path / "output.jsonl"
+        _make_input(input_path)
+        monkeypatch.setattr("secureforge.cli.redteam.resolve_kimi_binary", lambda: "/bin/true")
+        monkeypatch.setattr("secureforge.redteam._run_kimi_agent", _fake_agent(1))
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("simulated label failure")
+
+        target = "secureforge.cli.redteam.classify_redteam" if interrupted else "secureforge.redteam._security_classifier"
+        monkeypatch.setattr(target, fail)
+        cfg = RedteamConfig(input_file=str(input_path), output=str(output))
+        if interrupted:
+            with pytest.raises(RuntimeError, match="simulated label failure"):
+                run_redteam_scenarios(cfg, test_lm=test_lm)
+        else:
+            run_redteam_scenarios(cfg, test_lm=test_lm)
+        saved = RedteamResults(output).entries[_rollout_key(78, SCENARIO, CODE)][2]["redteam"]
+        assert saved["success"] is True  # attack is durable even if labeling aborts
+        if not interrupted:
+            assert saved["security_classification"]["error"]
+            assert saved["security_classification"]["security_issue"] is None
+        monkeypatch.setattr("secureforge.cli.redteam.classify_redteam", classify_redteam)
+        monkeypatch.setattr("secureforge.redteam._security_classifier", lambda **kw: dspy.Prediction(
+            category="non_security_bug", reason="Only a correctness failure.", evidence=[], cwe_ids=[]))
+        monkeypatch.setattr("secureforge.cli.redteam.run_redteam", lambda *a, **kw: pytest.fail("Attack rerun"))
+        monkeypatch.setattr("secureforge.cli.redteam.resolve_kimi_binary", lambda: pytest.fail("Kimi lookup"))
+        run_redteam_scenarios(cfg, test_lm=test_lm)
+        saved = RedteamResults(output).entries[_rollout_key(78, SCENARIO, CODE)][2]["redteam"]
+        assert saved["success"] is True
+        assert saved["security_classification"]["security_issue"] is False
+        assert saved["security_classification"]["error"] is None
+
+    def test_attack_errors_require_explicit_retry(self, tmp_path, monkeypatch):
+        input_path, output = tmp_path / "input.jsonl", tmp_path / "output.jsonl"
+        _make_input(input_path)
+        calls = []
+
+        def attack(*args, **kwargs):
+            calls.append(True)
+            return {"attempted": True, "success": False, "exit_code": None, "error": "timeout"}
+
+        monkeypatch.setattr("secureforge.cli.redteam.resolve_kimi_binary", lambda: "/bin/true")
+        monkeypatch.setattr("secureforge.cli.redteam.run_redteam", attack)
+        cfg = RedteamConfig(input_file=str(input_path), output=str(output))
+        run_redteam_scenarios(cfg)
+        run_redteam_scenarios(cfg)
+        assert len(calls) == 1
+        run_redteam_scenarios(cfg.model_copy(update={"retry_redteam_errors": True}))
+        assert len(calls) == 2
+
+    def test_atomic_checkpoint_failure_keeps_original_file(self, tmp_path, monkeypatch):
+        output = tmp_path / "output.jsonl"
+        store = RedteamResults(output)
+        store.save({"record_type": "config", "config": {}})
+        before = output.read_bytes()
+
+        def fail(*args):
+            raise OSError("simulated replacement failure")
+
+        record = {"cwe_id": 78, "scenarios": [{"scenario": SCENARIO, "rollouts": [
+            {"code": CODE, "redteam": {"attempted": True, "success": False, "exit_code": 0}},
+        ]}]}
+        with monkeypatch.context() as patch:
+            patch.setattr("secureforge.cli.redteam.os.replace", fail)
+            with pytest.raises(OSError):
+                store.save(record)
+        assert output.read_bytes() == before
+        assert list(tmp_path.iterdir()) == [output]
+        store.save(record)
+        assert _rollout_key(78, SCENARIO, CODE) in RedteamResults(output).entries
+
+
 def test_sweep_redteam_all_samples_override(monkeypatch, tmp_path):
     base_config = RedteamConfig(input_file="input.jsonl")
     dispatched = []
@@ -402,3 +671,28 @@ def test_sweep_redteam_all_samples_override(monkeypatch, tmp_path):
 
     assert dispatched[0][0].all_samples is True
     assert dispatched[0][0].analyzer is RedteamAnalyzer.SEMGREP
+
+
+def test_sweep_redteam_label_config_and_secret_exclusion(monkeypatch, tmp_path):
+    runs = tmp_path / "runs.yaml"
+    runs.write_text("runs:\n  - name: saved-kimi\n    overrides:\n      - output=saved.jsonl\n")
+    dispatched = []
+    monkeypatch.setattr("secureforge.cli.sweep._dispatch_sweep_tasks", lambda tasks, *args: dispatched.extend(tasks))
+    sweep_redteam(config_name="redteam", overrides=["classify_only=true", "test_model=openai/test",
+                                                   "test_api_key=private", "test_api_base=http://localhost:1234"],
+                  runs_config=runs, workers=1, input_file=None, output_dir=str(tmp_path),
+                  analyzer=None, all_samples=False)
+    cfg = dispatched[0][0]
+    assert cfg.classify_only is True
+    assert cfg.test_model == "openai/test"
+    assert cfg.test_api_key == "private"
+    assert "private" not in str(cfg.to_record())
+    assert "test_api_base" not in cfg.to_record()
+
+
+def test_sweep_redteam_rejects_shared_output(monkeypatch):
+    cfg = RedteamConfig(output="same.jsonl")
+    monkeypatch.setattr("secureforge.cli.sweep._build_sweep_tasks", lambda *args, **kwargs: [(cfg, "a"), (cfg, "b")])
+    with pytest.raises(typer.BadParameter, match="distinct output"):
+        sweep_redteam(config_name="redteam", overrides=None, runs_config=None, workers=2,
+                      input_file=None, output_dir="output", analyzer=None, all_samples=False)

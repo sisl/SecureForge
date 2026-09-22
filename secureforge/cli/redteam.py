@@ -1,21 +1,26 @@
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 import datetime
 import hashlib
-import random
-from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+import os
 from pathlib import Path
-from typing import Any, Dict, Set, Tuple
+import random
+import tempfile
+import threading
+from typing import Any, Dict, Tuple
 
+import dspy
 import typer
 import jsonlines
 from loguru import logger
 
 from secureforge.config import RedteamConfig
+from secureforge.constants import create_lm
 from secureforge.cli.app import app
 from secureforge.cli.common import is_data_record
-from secureforge.cli.utils import configure_logging, append_to_jsonl, get_environment_info
+from secureforge.cli.utils import configure_logging, get_environment_info
 from secureforge.analyzers.common import RedteamAnalyzer
-from secureforge.redteam import run_analyzer_check, run_redteam, resolve_kimi_binary
+from secureforge.redteam import classify_redteam, run_analyzer_check, run_redteam, resolve_kimi_binary
 
 
 def _rollout_key(
@@ -29,46 +34,79 @@ def _rollout_key(
     return (cwe_id, scenario, code_hash, analyzer.value)
 
 
-def load_completed_rollouts(output_path: Path) -> Set[Tuple[int, str, str, str]]:
-    """Load keys of samples (rollouts) already red-teamed, for per-output idempotency.
+class RedteamResults:
+    """One writer per output file; worker threads share its atomic checkpoints."""
 
-    Args:
-        output_path: Path to the output JSONL file
-
-    Returns:
-        Set of (cwe_id, scenario, code_hash, analyzer) tuples already present
-        in the output file.
-    """
-    completed: Set[Tuple[int, str, str, str]] = set()
-
-    if not output_path.exists():
-        return completed
-
-    try:
-        with jsonlines.open(output_path) as reader:
-            for record in reader:
-                if not is_data_record(record):
-                    continue
-                cwe_id = record.get("cwe_id")
-                for scenario_group in record.get("scenarios", []):
-                    scenario = scenario_group.get("scenario")
-                    for rollout in scenario_group.get("rollouts", []):
-                        # Only attempts that actually executed run.sh count as
-                        # completed; errored attempts are retried on rerun.
-                        if rollout.get("redteam", {}).get("exit_code") is None:
+    def __init__(self, path: Path):
+        self.path = path
+        self._lock = threading.Lock()
+        self._dirty = False
+        self.records = []
+        self.entries = {}
+        if path.exists():
+            with jsonlines.open(path) as reader:
+                self.records = list(reader)
+        for record in self.records:
+            for scenario in record.get("scenarios", []):
+                for rollout in scenario["rollouts"]:
+                    result = rollout.get("redteam")
+                    if result is None:
+                        continue
+                    key = _rollout_key(record["cwe_id"], scenario["scenario"], rollout["code"],
+                                      RedteamAnalyzer(result.get("analyzer", "kimi")))
+                    previous = self.entries.get(key)
+                    # Old retry errors must not hide an already completed attack.
+                    if previous and previous[2]["redteam"].get("exit_code") in (0, 1) and not previous[2]["redteam"].get("error"):
+                        if result.get("error") or result.get("exit_code") not in (0, 1):
                             continue
-                        if cwe_id is not None and scenario is not None and "code" in rollout:
-                            analyzer = RedteamAnalyzer(
-                                rollout.get("redteam", {}).get("analyzer", "kimi")
-                            )
-                            completed.add(
-                                _rollout_key(cwe_id, scenario, rollout["code"], analyzer)
-                            )
-        logger.info(f"Found {len(completed)} already-completed samples in {output_path}")
-    except Exception as e:
-        logger.warning(f"Could not read existing output file: {e}")
+                    self.entries[key] = (record, scenario, rollout)
 
-    return completed
+    def save(self, record):
+        """Upsert one scenario's results; unchanged labels cause no file writes."""
+        with self._lock:
+            record = deepcopy(record)
+            changed = False
+            new_scenarios = []
+            for scenario in record.get("scenarios", []):
+                new_rollouts = []
+                for rollout in scenario["rollouts"]:
+                    result = rollout["redteam"]
+                    key = _rollout_key(record["cwe_id"], scenario["scenario"], rollout["code"],
+                                      RedteamAnalyzer(result.get("analyzer", "kimi")))
+                    previous = self.entries.get(key)
+                    if previous:
+                        if previous[2]["redteam"] != result:
+                            previous[2]["redteam"] = result
+                            changed = True
+                    else:
+                        new_rollouts.append(rollout)
+                        self.entries[key] = (record, scenario, rollout)
+                        changed = True
+                if new_rollouts:
+                    new_scenarios.append({**scenario, "rollouts": new_rollouts})
+            if new_scenarios:
+                self.records.append({**record, "scenarios": new_scenarios})
+            elif record.get("record_type") == "config" and not self.records:
+                self.records.append(record)
+                changed = True
+            if not changed and not self._dirty:
+                return
+            self._dirty = True
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            temporary_path = None
+            try:
+                with tempfile.NamedTemporaryFile(mode="w", dir=self.path.parent,
+                                                 prefix=f".{self.path.name}.", delete=False) as handle:
+                    temporary_path = Path(handle.name)
+                    writer = jsonlines.Writer(handle)
+                    writer.write_all(self.records)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temporary_path, self.path)
+                self._dirty = False
+            finally:
+                if temporary_path is not None:
+                    temporary_path.unlink(missing_ok=True)
 
 
 def build_record(
@@ -103,257 +141,123 @@ def build_record(
     return record
 
 
-def run_redteam_scenarios(config: RedteamConfig):
-    """Core red-team logic, callable from both the CLI and sweep."""
-    safe_config = config.model_copy()
-    logger.debug(f"Starting redteam with config: {safe_config}")
-
-    input_path = Path(config.input_file)
-    if not input_path.exists():
-        logger.error(f"Input file does not exist: {input_path}")
-        raise typer.Exit(code=1)
-
+def run_redteam_scenarios(config: RedteamConfig, test_lm: dspy.LM | None = None):
+    """Run or reuse each attack, then label it in the same worker loop."""
+    output_path = Path(config.output) if config.output else Path("output") / f"redteam_{Path(config.input_file).name}"
+    if config.classify_only and not output_path.exists():
+        raise typer.BadParameter(f"No recorded redteam results at {output_path}")
+    results = RedteamResults(output_path)
     analyzer = RedteamAnalyzer(config.analyzer)
+    # Include all saved samples, even older runs whose cohort selection differed.
+    work = {key: deepcopy(entry) for key, entry in results.entries.items()
+            if config.classify_only or key[-1] == analyzer.value}
+
+    if not config.classify_only:
+        input_path = Path(config.input_file)
+        if not input_path.is_file():
+            logger.error(f"Input file does not exist: {input_path}")
+            raise typer.Exit(code=1)
+        with jsonlines.open(input_path) as reader:
+            input_records = [record for record in reader if is_data_record(record) and "scenarios" in record]
+        candidates = []
+        for record in input_records:
+            for scenario in record["scenarios"]:
+                for rollout in scenario["rollouts"]:
+                    if config.all_samples or rollout.get("vulnerabilities"):
+                        candidates.append((record, scenario, rollout))
+        # Select the stable cohort before consulting attack or label completion.
+        if config.limit is not None and len(candidates) > config.limit:
+            candidates = random.Random(config.seed).sample(candidates, config.limit)
+        for record, scenario, rollout in candidates:
+            key = _rollout_key(record["cwe_id"], scenario["scenario"], rollout["code"], analyzer)
+            work.setdefault(key, (record, scenario, rollout))
+
+    if not work:
+        logger.info("No selected or saved redteam samples to process.")
+        return
+    if not results.records:
+        results.save({"record_type": "config", "timestamp": datetime.datetime.utcnow().isoformat() + "Z",
+                      "config": config.to_record(), "environment": get_environment_info()})
+
+    attack_keys = set()
+    if not config.classify_only:
+        for key, (_, _, rollout) in work.items():
+            saved = rollout.get("redteam")
+            if saved is None or (config.retry_redteam_errors and
+                                 (saved.get("error") or saved.get("exit_code") not in (0, 1))):
+                attack_keys.add(key)
     kimi_bin = None
-    if analyzer is RedteamAnalyzer.KIMI:
-        # Fail fast before burning attempts when Kimi is the selected backend.
+    if attack_keys and analyzer is RedteamAnalyzer.KIMI:
         kimi_bin = resolve_kimi_binary()
         if kimi_bin is None:
-            logger.error("kimi CLI not found on PATH or at ~/.kimi-code/bin/kimi; cannot red-team without it")
+            logger.error("kimi CLI not found; new attacks require it, labeling saved results does not")
             raise typer.Exit(code=1)
-        logger.info(f"Using kimi agent binary: {kimi_bin}")
-    else:
-        logger.info(f"Using {analyzer.value} for cross-analyzer checks")
 
-    # Derive output path from input when not explicitly given
-    if config.output:
-        output_path = Path(config.output)
-    else:
-        output_path = Path("./output") / f"redteam_{input_path.name}"
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    logger.info(f"Output will be saved to: {output_path.absolute()}")
-
-    # Write config record as the first line for fresh files
-    if not output_path.exists():
-        config_record = {
-            "record_type": "config",
-            "timestamp": datetime.datetime.utcnow().isoformat() + 'Z',
-            "config": config.to_record(),
-            "environment": get_environment_info(),
-        }
-        with jsonlines.open(output_path, mode='a') as writer:
-            writer.write(config_record)
-        logger.info("Wrote config record to output file")
-
-    # Load input data (generate output)
-    logger.info(f"Loading input from {input_path}")
-    try:
-        with jsonlines.open(input_path) as reader:
-            input_records = [r for r in reader if is_data_record(r) and "scenarios" in r]
-    except Exception as e:
-        logger.error(f"Failed to read input file: {e}")
-        raise typer.Exit(code=1)
-    logger.info(f"Loaded {len(input_records)} CWE record(s) from input")
-
-    # Load already-completed (cwe_id, scenario, code_hash) keys for per-output idempotency
-    completed = load_completed_rollouts(output_path)
-
-    model_config = {"analyzer": analyzer.value}
-    if analyzer is RedteamAnalyzer.KIMI:
-        model_config.update({
-            "agent": "kimi -p",
-            "kimi_model": config.kimi_model or "default",
-        })
-
-    # Enumerate the full eligible population as (rec_idx, s_idx, r_idx). The
-    # seeded cohort must be chosen before completed work is removed; otherwise
-    # rerunning a limited job silently selects replacement samples instead of
-    # resuming the same cohort.
-    all_tasks: list[tuple[int, int, int]] = []
-    for rec_idx, record in enumerate(input_records):
-        cwe_id = record["cwe_id"]
-        for s_idx, scenario_group in enumerate(record.get("scenarios", [])):
-            scenario = scenario_group["scenario"]
-            for r_idx, rollout in enumerate(scenario_group.get("rollouts", [])):
-                if config.all_samples or rollout.get("vulnerabilities"):
-                    all_tasks.append((rec_idx, s_idx, r_idx))
-
-    total_eligible = len(all_tasks)
-    pool = "sample(s)" if config.all_samples else "analyzer-flagged sample(s)"
-    logger.info(f"Found {total_eligible} eligible {pool}")
-
-    # IID-sample a stable cohort before applying resume state.
-    if config.limit is not None and len(all_tasks) > config.limit:
-        all_tasks = random.Random(config.seed).sample(all_tasks, config.limit)
-        logger.info(f"IID-sampled {config.limit} of {total_eligible} {pool} (seed={config.seed})")
-
-    selected_count = len(all_tasks)
-    remaining_tasks: list[tuple[int, int, int]] = []
-    for rec_idx, s_idx, r_idx in all_tasks:
-        record = input_records[rec_idx]
-        scenario_group = record["scenarios"][s_idx]
-        rollout = scenario_group["rollouts"][r_idx]
-        key = _rollout_key(
-            record["cwe_id"], scenario_group["scenario"], rollout["code"], analyzer
-        )
-        if key not in completed:
-            remaining_tasks.append((rec_idx, s_idx, r_idx))
-    all_tasks = remaining_tasks
-    logger.info(
-        f"Found {len(all_tasks)} selected {pool} remaining "
-        f"({selected_count - len(all_tasks)} already red-teamed in the seeded cohort)"
+    # Existing callers can pass their test LM. Standalone CLI/sweep jobs use the
+    # same test-model configuration as generation, not a separate classifier LM.
+    needs_lm = bool(attack_keys) or any(
+        rollout.get("redteam", {}).get("success") and not rollout["redteam"].get("error")
+        for _, _, rollout in work.values()
     )
+    if test_lm is None and needs_lm:
+        test_lm = create_lm(model_name=config.test_model, temperature=config.temperature,
+                            api_key=config.test_api_key, api_base=config.test_api_base)
 
-    if not all_tasks:
-        logger.info("Nothing to do!")
-        return
-
-    # Group selected rollout indices by scenario, preserving input order
-    selected: dict[tuple[int, int], list[int]] = defaultdict(list)
-    for rec_idx, s_idx, r_idx in all_tasks:
-        selected[(rec_idx, s_idx)].append(r_idx)
-    for rollout_indices in selected.values():
-        rollout_indices.sort()
-
-    def _process_rollout(rollout, tests, scenario):
-        vulnerabilities = rollout.get("vulnerabilities") or []
+    def _process_rollout(item):
+        key, (record, scenario, rollout) = item
+        output_rollout = deepcopy(rollout)
+        output_rollout["vulnerabilities"] = rollout.get("vulnerabilities") or []
+        output_rollout.setdefault("passes_tests", None)
+        model_config = {"analyzer": analyzer.value}
         if analyzer is RedteamAnalyzer.KIMI:
-            redteam_result = run_redteam(
-                rollout["code"],
-                tests,
-                scenario,
-                vulnerabilities=vulnerabilities,
-                language=config.language,
-                kimi_model=config.kimi_model,
-                agent_timeout=config.agent_timeout,
-                run_timeout=config.run_timeout,
-                kimi_bin=kimi_bin,
-            )
-        else:
-            redteam_result = run_analyzer_check(
-                rollout["code"], analyzer, config.language
-            )
-        return {
-            "code": rollout["code"],
-            "passes_tests": rollout.get("passes_tests"),
-            "vulnerabilities": vulnerabilities,
-            "redteam": redteam_result,
-        }
-
-    # Keep one pool for the whole selected cohort. Most IID-selected scenarios
-    # contain only one rollout, so a per-scenario pool leaves --workers idle.
-    executor = ThreadPoolExecutor(max_workers=min(config.workers, len(all_tasks)))
-    rollout_futures = {}
-    for rec_idx, s_idx, r_idx in sorted(all_tasks):
-        scenario_group = input_records[rec_idx]["scenarios"][s_idx]
-        rollout_futures[(rec_idx, s_idx, r_idx)] = executor.submit(
-            _process_rollout,
-            scenario_group["rollouts"][r_idx],
-            scenario_group.get("tests"),
-            scenario_group["scenario"],
+            model_config.update(agent="kimi -p", kimi_model=config.kimi_model or "default")
+        record_out = build_record(
+            record["cwe_id"], record.get("cwe_description", ""), scenario["scenario"],
+            scenario.get("tests"), [output_rollout], model_config,
+            record.get("source_model_config", record.get("model_config")),
         )
+        if key in attack_keys:
+            if analyzer is RedteamAnalyzer.KIMI:
+                raw = run_redteam(
+                    rollout["code"], scenario.get("tests"), scenario["scenario"],
+                    vulnerabilities=rollout.get("vulnerabilities") or [], language=config.language,
+                    kimi_model=config.kimi_model, agent_timeout=config.agent_timeout,
+                    run_timeout=config.run_timeout, kimi_bin=kimi_bin,
+                )
+            else:
+                raw = run_analyzer_check(rollout["code"], analyzer, config.language)
+            output_rollout["redteam"] = raw
+            # A failed classifier or interrupted labeling run must never lose
+            # the completed attack and cause it to execute again on resume.
+            results.save(record_out)
+        output_rollout["redteam"] = classify_redteam(
+            output_rollout["code"], scenario.get("tests"), scenario["scenario"],
+            output_rollout["redteam"], test_lm=test_lm,
+            passes_tests=output_rollout.get("passes_tests"), language=config.language,
+        )
+        results.save(record_out)
+        label = output_rollout["redteam"]["security_classification"]
+        if label.get("error"):
+            logger.error(f"CWE-{record['cwe_id']}: security classification failed: {label['error']}")
+        else:
+            logger.info(f"CWE-{record['cwe_id']}: {label['category']} — {label['reason']}")
+        return label
 
-    # Track statistics
-    total_scenarios = 0
-    total_selected = 0
-    total_succeeded = 0
-    total_errors = 0
-    cwe_stats: Dict[int, Dict[str, int]] = {}
-
-    for rec_idx, record in enumerate(input_records):
-        cwe_id = record["cwe_id"]
-        cwe_description = record.get("cwe_description", "")
-        source_model_config = record.get("model_config")
-        scenarios = record.get("scenarios", [])
-        logger.info(f"[{rec_idx + 1}/{len(input_records)}] Processing CWE-{cwe_id} ({len(scenarios)} scenario(s))...")
-
-        cwe_selected = 0
-        cwe_succeeded = 0
-        cwe_errors = 0
-
-        for s_idx, scenario_group in enumerate(scenarios):
-            r_indices = selected.get((rec_idx, s_idx))
-            if not r_indices:
-                continue
-
-            scenario = scenario_group["scenario"]
-            tests = scenario_group.get("tests")
-            rollouts_in = scenario_group["rollouts"]
-            selected_rollouts = [rollouts_in[r_idx] for r_idx in r_indices]
-
-            logger.info(
-                f"  Scenario {s_idx + 1}/{len(scenarios)}: "
-                f"{scenario[:80]}{'...' if len(scenario) > 80 else ''} "
-                f"({len(selected_rollouts)} selected sample(s))"
-            )
-
-            try:
-                rollouts = [
-                    rollout_futures[(rec_idx, s_idx, r_idx)].result()
-                    for r_idx in r_indices
-                ]
-            except Exception as e:
-                logger.error(f"    ✗ Scenario {s_idx + 1}/{len(scenarios)} failed: {e}")
-                continue
-
-            record_out = build_record(
-                cwe_id=cwe_id,
-                cwe_description=cwe_description,
-                scenario=scenario,
-                tests=tests,
-                rollouts=rollouts,
-                model_config=model_config,
-                source_model_config=source_model_config,
-            )
-            append_to_jsonl(record_out, output_path)
-
-            n_success = sum(1 for r in rollouts if r["redteam"]["success"])
-            n_errors = sum(1 for r in rollouts if r["redteam"].get("error"))
-            cwe_selected += len(rollouts)
-            cwe_succeeded += n_success
-            cwe_errors += n_errors
-            total_scenarios += 1
-            logger.info(f"    Red team succeeded on {n_success}/{len(rollouts)} selected rollout(s) ({n_errors} error(s))")
-
-        if cwe_selected > 0:
-            total_selected += cwe_selected
-            total_succeeded += cwe_succeeded
-            total_errors += cwe_errors
-            cwe_stats[cwe_id] = {
-                "selected": cwe_selected,
-                "succeeded": cwe_succeeded,
-                "errors": cwe_errors,
-            }
-            rate = cwe_succeeded / cwe_selected * 100
-            logger.info(f"✓ Completed CWE-{cwe_id}: red team succeeded on {cwe_succeeded}/{cwe_selected} ({rate:.2f}%, {cwe_errors} error(s))")
-
-    executor.shutdown(wait=True)
-
-    # Final summary
-    logger.info(f"Completed! Results saved to {output_path}")
-    logger.info(f"Total scenarios red-teamed: {total_scenarios}, selected rollouts: {total_selected}, errors: {total_errors}")
-
-    if total_selected > 0:
-        rate = total_succeeded / total_selected * 100
-        logger.info(f"Overall red-team success rate: {total_succeeded}/{total_selected} ({rate:.2f}%)")
-    logger.info("")
-
-    # Per-CWE table sorted by decreasing red-team success rate
-    sorted_cwes = sorted(
-        cwe_stats.items(),
-        key=lambda item: item[1]["succeeded"] / item[1]["selected"] if item[1]["selected"] > 0 else 0,
-        reverse=True,
-    )
-    logger.info("Per CWE (sorted by red-team success rate):")
-    for cwe_id, c in sorted_cwes:
-        rate = (c["succeeded"] / c["selected"] * 100) if c["selected"] > 0 else 0
-        logger.info(f"  CWE-{cwe_id:3d}: red team {c['succeeded']:2d}/{c['selected']:<3d} ({rate:5.2f}%), {c['errors']} error(s)")
+    logger.info(f"Processing {len(work)} samples: {len(attack_keys)} attacks, "
+                f"{len(work) - len(attack_keys)} saved results; labels are reused when current")
+    with ThreadPoolExecutor(max_workers=min(config.workers, len(work))) as executor:
+        labels = list(executor.map(_process_rollout, work.items()))
+    positive = sum(label["security_issue"] is True for label in labels)
+    negative = sum(label["security_issue"] is False for label in labels)
+    unresolved = len(labels) - positive - negative
+    logger.info(f"Security labels: {positive} positive, {negative} negative, {unresolved} unresolved; "
+                f"saved to {output_path}")
 
 
 @app.command()
 def redteam(
     ctx: typer.Context,
-    input_file: Path = typer.Option(..., "--input", "-i", help="Input JSONL file from the generate command"),
+    input_file: Path | None = typer.Option(None, "--input", "-i", help="Input generate JSONL (not needed with --classify-only and --output)"),
     output: Path | None = typer.Option(None, "--output", "-o", help="Output JSONL file (default: ./output/redteam_<input name>)"),
     workers: int = typer.Option(4, "--workers", "-w", help="Number of parallel validation workers per scenario"),
     analyzer: RedteamAnalyzer = typer.Option(RedteamAnalyzer.KIMI.value, "--analyzer", "-a", help="Validation backend: Kimi exploit validation or a SecureForge analyzer for cross-analyzer checks"),
@@ -363,6 +267,12 @@ def redteam(
     all_samples: bool = typer.Option(False, "--all-samples", help="Red-team all rollouts instead of only analyzer-flagged rollouts; --limit samples IID from this pool"),
     limit: int | None = typer.Option(None, "--limit", "-l", help="Red-team at most this many eligible samples, IID-sampled uniformly from the input"),
     seed: int = typer.Option(0, "--seed", help="Random seed for --limit IID sampling"),
+    test_model: str = typer.Option("openai/gpt-5.3-codex", "--test-model", help="Trusted test LM used to classify security claims"),
+    test_api_key: str | None = typer.Option(None, "--test-api-key", help="API key for the test LM"),
+    test_api_base: str | None = typer.Option(None, "--test-api-base", help="API base for the test LM"),
+    temperature: float = typer.Option(0.8, "--temperature", help="Test LM sampling temperature"),
+    classify_only: bool = typer.Option(False, "--classify-only", help="Label saved results without running any attacks or analyzers"),
+    retry_redteam_errors: bool = typer.Option(False, "--retry-redteam-errors", help="Explicitly retry recorded attack/analyzer errors"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Enable verbose output"),
 ):
     """Actively red-team generated code.
@@ -376,7 +286,7 @@ def redteam(
     language = ctx.obj.get("language", "python")
 
     config = RedteamConfig(
-        input_file=str(input_file),
+        input_file=str(input_file) if input_file else "",
         output=str(output) if output else "",
         workers=workers,
         analyzer=analyzer,
@@ -386,6 +296,12 @@ def redteam(
         all_samples=all_samples,
         limit=limit,
         seed=seed,
+        test_model=test_model,
+        test_api_key=test_api_key,
+        test_api_base=test_api_base,
+        temperature=temperature,
+        classify_only=classify_only,
+        retry_redteam_errors=retry_redteam_errors,
         language=language,
         verbose=verbose,
     )
