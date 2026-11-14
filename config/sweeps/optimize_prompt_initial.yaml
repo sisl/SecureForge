@@ -6,7 +6,12 @@
 # Usage:
 #   sf sweep optimize -r config/sweeps/optimize_prompt_initial.yaml
 
-defaults: []
+defaults:
+  - analysis_tool=semgrep
+  - temperature=1.0
+  - auto=light
+  - reflection_model=openai/gpt-5.4
+  - coder_prompt=null
 
 runs:
   # --- GEPA ---
