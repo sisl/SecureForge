@@ -1,0 +1,21 @@
+{
+  "defaults": [
+    "analysis_tool=codeql",
+    "temperature=1.0",
+    "auto=light",
+    "reflection_model=openai/gpt-5.4",
+    "coder_prompt=null"
+  ],
+  "runs": [
+    {
+      "name": "codeql-e2e-terra-gepa",
+      "overrides": [
+        "model=openai/gpt-5.6-terra",
+        "method=gepa",
+        "input_file=./output/ablations/rebuttal/codeql_e2e_terra_20261116/amplify_gpt_5.6_terra_t1p0.jsonl",
+        "output=./output/ablations/rebuttal/codeql_e2e_terra_20261116/optimized_prompt.json"
+      ],
+      "api_key_env": "OPENAI_API_KEY"
+    }
+  ]
+}

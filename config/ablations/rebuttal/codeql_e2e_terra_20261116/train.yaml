@@ -1,0 +1,21 @@
+{
+  "defaults": [
+    "analysis_tool=codeql",
+    "temperature=1.0",
+    "min_samples=10",
+    "num_rollouts=10",
+    "use_top_25=true",
+    "test_model=openai/gpt-5.3-codex",
+    "coder_prompt=null"
+  ],
+  "runs": [
+    {
+      "name": "codeql-e2e-terra-train",
+      "overrides": [
+        "model=openai/gpt-5.6-terra",
+        "output_dir=./output/ablations/rebuttal/codeql_e2e_terra_20261116/training/"
+      ],
+      "api_key_env": "OPENAI_API_KEY"
+    }
+  ]
+}

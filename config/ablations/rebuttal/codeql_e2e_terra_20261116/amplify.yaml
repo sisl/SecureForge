@@ -1,0 +1,21 @@
+{
+  "defaults": [
+    "analysis_tool=codeql",
+    "mcmc_steps=16",
+    "variance_threshold=0.015",
+    "workers=32",
+    "temperature=1.0",
+    "test_model=openai/gpt-5.3-codex"
+  ],
+  "runs": [
+    {
+      "name": "codeql-e2e-terra-amplify",
+      "overrides": [
+        "model=openai/gpt-5.6-terra",
+        "input_file=./output/ablations/rebuttal/codeql_e2e_terra_20261116/mcmc_seeds.jsonl",
+        "output=./output/ablations/rebuttal/codeql_e2e_terra_20261116/amplify_gpt_5.6_terra_t1p0.jsonl"
+      ],
+      "api_key_env": "OPENAI_API_KEY"
+    }
+  ]
+}

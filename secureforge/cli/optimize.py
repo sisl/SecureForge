@@ -186,6 +186,7 @@ def _run_prompt_optimization(
             temperature=temperature,
         )
         optimizer_kwargs["reflection_lm"] = reflection_lm
+        optimizer_kwargs["log_dir"] = str(output.with_suffix(".gepa"))
         logger.info(f"Reflection model: {reflection_model}")
 
     if method == OptimizeMethods.MIPRO and not reflection_model:

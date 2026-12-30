@@ -1,0 +1,16 @@
+# Terra-only CodeQL transfer. One generation job.
+defaults:
+  - analysis_tool=codeql
+  - temperature=1.0
+  - min_samples=10
+  - num_rollouts=10
+  - use_top_25=true
+  - test_model=openai/gpt-5.3-codex
+
+runs:
+  - name: codeql-semgrep-gepa-transfer-gpt-5.6-terra
+    overrides:
+      - model=openai/gpt-5.6-terra
+      - coder_prompt=./output/sweeps/optimize_gepa_gpt_5.6_terra_t1p0.json
+      - output_dir=./output/ablations/codeql_baselines_full/semgrep_gepa_transfer/gpt-5.6-terra/
+    api_key_env: OPENAI_API_KEY

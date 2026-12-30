@@ -1,0 +1,17 @@
+# Evaluate Terra's raw-trained GEPA prompt after optimize_raw.yaml finishes.
+# Compare with the saved Terra standard and MCMC-trained GEPA results.
+defaults:
+  - analysis_tool=semgrep
+  - temperature=1.0
+  - min_samples=10
+  - num_rollouts=10
+  - use_top_25=true
+  - test_model=openai/gpt-5.3-codex
+
+runs:
+  - name: raw-gepa-gpt-5.6-terra
+    overrides:
+      - model=openai/gpt-5.6-terra
+      - coder_prompt=./output/sweeps/optimize_prompt_initial_gepa_gpt_5.6_terra_t1p0.json
+      - output_dir=./output/ablations/rebuttal/raw_gepa_terra/
+    api_key_env: OPENAI_API_KEY
