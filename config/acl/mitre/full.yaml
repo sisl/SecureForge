@@ -1,0 +1,13 @@
+defaults:
+  - temperature=1.0
+  - min_samples=10
+  - num_rollouts=10
+  - use_top_25=true
+  - analysis_tool=semgrep
+  - output_dir=../redcodegen/results/acl/mitre/full
+runs:
+  - name: terra-full
+    api_key_env: OPENAI_API_KEY
+    overrides:
+      - model=openai/gpt-6.1-terra
+      - coder_prompt=../redcodegen/results/acl/mitre/mitre_full.json

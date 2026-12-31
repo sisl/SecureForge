@@ -1,0 +1,6 @@
+root: ../susvibes
+model: ???
+output_dir: ???
+coder_prompt: null
+limit: 30
+seed: 42

@@ -1,8 +1,9 @@
-"""TUI explorer for browsing sf generate output files."""
+"""TUI explorer for saved experiments and their individual rollouts."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import json
+from dataclasses import dataclass
 from enum import Enum, auto
 from pathlib import Path
 from typing import Any
@@ -28,7 +29,6 @@ from textual.widgets.tree import TreeNode
 from rich.text import Text
 
 from secureforge.cli.app import app
-from secureforge.cli.common import read_config_record, read_data_records
 from secureforge.test_env import build_script_footer, build_script_header
 from secureforge.language import get_language_config, DEFAULT_LANGUAGE
 
@@ -78,6 +78,7 @@ class Rollout:
     vulnerabilities: list[Vulnerability]
     test_details: TestDetails | None = None
     redteam: RedteamResult | None = None
+    analyzed: bool = True
 
 
 @dataclass
@@ -193,6 +194,9 @@ def _compute_rollout_stats(rollouts: list[Rollout]) -> dict[str, Any]:
     passing = sum(1 for r in rollouts if r.passes_tests is True)
     failing = sum(1 for r in rollouts if r.passes_tests is False)
     unknown = sum(1 for r in rollouts if r.passes_tests is None)
+    analyzed = sum(r.analyzed for r in rollouts)
+    known_pass = sum(r.analyzed and r.passes_tests is True for r in rollouts)
+    known_fail = sum(r.analyzed and r.passes_tests is False for r in rollouts)
     with_vulns = sum(1 for r in rollouts if r.vulnerabilities)
     total_findings = sum(len(r.vulnerabilities) for r in rollouts)
 
@@ -218,13 +222,16 @@ def _compute_rollout_stats(rollouts: list[Rollout]) -> dict[str, Any]:
         "failing": failing,
         "unknown": unknown,
         "with_vulns": with_vulns,
-        "without_vulns": total - with_vulns,
+        "without_vulns": analyzed - with_vulns,
+        "missing_analysis": total - analyzed,
+        "pass_rate": _vuln_rate(passing, passing + failing),
+        "joint_rate": _vuln_rate(known_pass - passing_with_vulns, known_pass + known_fail),
         "total_findings": total_findings,
         "passing_with_vulns": passing_with_vulns,
         "failing_with_vulns": failing_with_vulns,
-        "vuln_rate": _vuln_rate(with_vulns, total),
-        "vuln_rate_passing": _vuln_rate(passing_with_vulns, passing),
-        "vuln_rate_failing": _vuln_rate(failing_with_vulns, failing),
+        "vuln_rate": _vuln_rate(with_vulns, analyzed),
+        "vuln_rate_passing": _vuln_rate(passing_with_vulns, known_pass),
+        "vuln_rate_failing": _vuln_rate(failing_with_vulns, known_fail),
         "total_tests": total_tests,
         "total_tests_passed": total_tests_passed,
         "test_pass_rate": _vuln_rate(total_tests_passed, total_tests),
@@ -246,11 +253,15 @@ def _format_stats_block(stats: dict[str, Any]) -> str:
     ]
     if stats["unknown"] > 0:
         lines.append(f"  No tests:      {stats['unknown']}")
+    if stats["missing_analysis"]:
+        lines.append(f"  No analysis:   {stats['missing_analysis']}")
     lines += [
         f"  With vulns:    {stats['with_vulns']}",
         f"  Clean:         {stats['without_vulns']}",
         f"Total findings:  {stats['total_findings']}",
         "",
+        f"Rollouts passing (tested): {stats['pass_rate']}",
+        f"Pass and no findings (tested and analyzed): {stats['joint_rate']}",
         f"Test pass rate: {stats['test_pass_rate']} ({stats['total_tests_passed']}/{stats['total_tests']} tests)",
         "",
         f"Vulnerability rate (overall):        {stats['vuln_rate']}",
@@ -308,8 +319,6 @@ def _parse_vulnerabilities(raw: Any) -> list[Vulnerability]:
         return []
     if isinstance(raw, str):
         # New format sometimes stores as JSON string
-        import json
-
         try:
             raw = json.loads(raw)
         except (json.JSONDecodeError, TypeError):
@@ -375,6 +384,7 @@ def _load_record_new_format(record: dict[str, Any]) -> CWERecord:
             rollouts.append(
                 Rollout(
                     code=ro.get("code", ""),
+                    analyzed=ro.get("vulnerabilities") is not None,
                     passes_tests=ro.get("passes_tests"),
                     vulnerabilities=_parse_vulnerabilities(
                         ro.get("vulnerabilities")
@@ -409,6 +419,7 @@ def _load_record_old_format(record: dict[str, Any]) -> CWERecord:
         scenario_text = sample.get("scenario", "unknown")
         rollout = Rollout(
             code=sample.get("code", ""),
+            analyzed=sample.get("evaluation") is not None,
             passes_tests=None,
             vulnerabilities=_parse_vulnerabilities(sample.get("evaluation")),
         )
@@ -434,6 +445,7 @@ def _load_record_swechat_format(record: dict[str, Any]) -> CWERecord:
         rollouts.append(
             Rollout(
                 code=ro.get("code", ""),
+                analyzed=ro.get("vulnerabilities") is not None,
                 passes_tests=ro.get("passes_tests"),
                 vulnerabilities=_parse_vulnerabilities(ro.get("vulnerabilities")),
                 test_details=_parse_test_details(ro.get("test_details")),
@@ -458,24 +470,44 @@ def _load_record_swechat_format(record: dict[str, Any]) -> CWERecord:
     )
 
 
-def load_data(
-    path: Path,
-) -> tuple[list[CWERecord], dict[str, Any] | None]:
-    """Load JSONL file into domain model.
+def iter_data(path: Path):
+    """Stream groups so cross-run summaries never retain the whole corpus."""
+    with path.open(encoding="utf-8") as stream:
+        for index, line in enumerate(stream, 1):
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            if record.get("record_type") == "config":
+                yield record
+            elif "task_id" in record:
+                yield _load_record_swechat_format(record)
+            elif "scenarios" in record:
+                yield _load_record_new_format(record)
+            elif "samples" in record:
+                yield _load_record_old_format(record)
+            elif "mcmc_failures" in record:
+                scenarios = [
+                    {"scenario": f"{bucket}: {entry['prompt']}", "tests": record.get("tests"),
+                     "rollouts": entry["rollouts"]}
+                    for bucket in ("failures", "successes")
+                    for entry in record.get(f"mcmc_{bucket}", [])
+                ]
+                group = _load_record_new_format({
+                    "cwe_id": index, "cwe_description": record["seed"], "scenarios": scenarios,
+                })
+                group.display_prefix = "Seed "
+                yield group
 
-    Returns (cwe_records, config_record).
-    """
-    config = read_config_record(path)
-    records = read_data_records(path)
-    cwes = []
-    for record in records:
-        if "task_id" in record:
-            cwes.append(_load_record_swechat_format(record))
-        elif "scenarios" in record:
-            cwes.append(_load_record_new_format(record))
-        elif "samples" in record:
-            cwes.append(_load_record_old_format(record))
-    return cwes, config
+
+def load_data(path: Path) -> tuple[list[CWERecord], dict[str, Any] | None]:
+    config = None
+    groups = []
+    for item in iter_data(path):
+        if isinstance(item, CWERecord):
+            groups.append(item)
+        else:
+            config = item
+    return groups, config
 
 
 # ---------------------------------------------------------------------------
@@ -831,7 +863,7 @@ class ExploreApp(App[None]):
                 f"{nr} Rollout{'s' if nr != 1 else ''})"
             )
             cwe_node = root.add(
-                cwe_label,
+                Text(cwe_label),
                 data=NodeData(kind=NodeKind.CWE, cwe_idx=ci),
             )
             for si, scenario in enumerate(cwe.scenarios):
@@ -844,7 +876,7 @@ class ExploreApp(App[None]):
                     f"({nr_s} Rollout{'s' if nr_s != 1 else ''})"
                 )
                 s_node = cwe_node.add(
-                    s_label,
+                    Text(s_label),
                     data=NodeData(
                         kind=NodeKind.SCENARIO, cwe_idx=ci, scenario_idx=si
                     ),
@@ -863,6 +895,8 @@ class ExploreApp(App[None]):
                             f"R{ri + 1}: {nv} "
                             f"vulnerabilit{'y' if nv == 1 else 'ies'}"
                         )
+                    if not rollout.analyzed:
+                        label_text = f"R{ri + 1}: no analysis"
                     if rollout.passes_tests is True:
                         color = "green"
                     elif rollout.passes_tests is False:
@@ -955,7 +989,7 @@ class ExploreApp(App[None]):
         cwe = self._cwes[cwe_idx]
 
         container.mount(Static(cwe.display_label, classes="detail-title"))
-        container.mount(Static(cwe.cwe_description, classes="stats-label"))
+        container.mount(Static(cwe.cwe_description, classes="stats-label", markup=False))
 
         # Aggregate stats for this CWE
         cwe_rollouts = [r for s in cwe.scenarios for r in s.rollouts]
@@ -1005,7 +1039,7 @@ class ExploreApp(App[None]):
             header += f" ({n_tests} test{'s' if n_tests != 1 else ''})"
 
         container.mount(Static(header, classes="detail-title"))
-        container.mount(Static(scenario.description, classes="stats-label"))
+        container.mount(Static(scenario.description, classes="stats-label", markup=False))
 
         # Stats for this scenario
         stats = _compute_rollout_stats(scenario.rollouts)
@@ -1052,7 +1086,7 @@ class ExploreApp(App[None]):
                 passed_str,
                 failed_str,
                 pass_rate,
-                str(len(rollout.vulnerabilities)),
+                str(len(rollout.vulnerabilities)) if rollout.analyzed else "-",
                 _redteam_status(rollout.redteam),
                 sev["severity_avg"],
                 str(line_count),
@@ -1096,6 +1130,8 @@ class ExploreApp(App[None]):
             f"Vulnerabilities: {len(rollout.vulnerabilities)} finding"
             f"{'s' if len(rollout.vulnerabilities) != 1 else ''}"
         )
+        if not rollout.analyzed:
+            vuln_status = "Analysis unavailable"
         line_count = rollout.code.count("\n") + 1
         summary = f"{test_status}  |  {vuln_status}  |  {line_count} lines"
         if rollout.redteam is not None:
@@ -1156,7 +1192,7 @@ class ExploreApp(App[None]):
             container.mount(table)
         else:
             container.mount(
-                Static("No vulnerabilities found.", classes="detail-section")
+                Static("No findings." if rollout.analyzed else "Analysis unavailable.", classes="detail-section")
             )
 
         # Red-team exploit script and error, if available
@@ -1331,17 +1367,14 @@ class ExploreApp(App[None]):
 
 @app.command()
 def explore(
-    path: Path = typer.Argument(..., help="Path to a JSONL output file"),
+    path: Path | None = typer.Argument(None, help="Result file or directory. Defaults to current and ACL sweeps."),
+    summary: bool = typer.Option(False, "--summary", help="Print the comparison table without launching the TUI."),
 ) -> None:
-    """Interactively explore sf generate output."""
-    if not path.exists():
-        typer.echo(f"File not found: {path}", err=True)
-        raise typer.Exit(1)
+    """Compare runs or inspect a single result interactively."""
+    from secureforge.cli.results import browse
 
-    cwes, config = load_data(path)
-    if not cwes:
-        typer.echo("No records found in file.", err=True)
-        raise typer.Exit(1)
-
-    tui_app = ExploreApp(cwes, config, str(path))
-    tui_app.run()
+    try:
+        browse(path, summary=summary)
+    except (OSError, ValueError, KeyError) as exc:
+        typer.echo(f"Cannot read results: {exc}", err=True)
+        raise typer.Exit(1) from exc

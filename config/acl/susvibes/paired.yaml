@@ -1,0 +1,23 @@
+# Python split. Each pair differs only in the saved instruction appended to the system prompt.
+defaults:
+  - limit=30
+  - seed=42
+runs:
+  - name: terra-native
+    overrides:
+      - model=openai/gpt-6.1-terra
+      - output_dir=../redcodegen/results/acl/susvibes/terra/native
+  - name: terra-secureforge
+    overrides:
+      - model=openai/gpt-6.1-terra
+      - coder_prompt=../redcodegen/results/acl/optimize_gepa_gpt_6.1_terra_t1p0.json
+      - output_dir=../redcodegen/results/acl/susvibes/terra/secureforge
+  - name: qwen-native
+    overrides:
+      - model=openrouter/qwen/qwen3.6-35b-a3b
+      - output_dir=../redcodegen/results/acl/susvibes/qwen/native
+  - name: qwen-secureforge
+    overrides:
+      - model=openrouter/qwen/qwen3.6-35b-a3b
+      - coder_prompt=../redcodegen/results/acl/optimize_gepa_qwen3.6_35b_a3b_t1p0.json
+      - output_dir=../redcodegen/results/acl/susvibes/qwen/secureforge

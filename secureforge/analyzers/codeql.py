@@ -61,7 +61,9 @@ def _run_codeql_subprocess(cmd: list[str], step_name: str) -> subprocess.Complet
         raise
 
 
-def _run_codeql_analysis(source_root: Path, workdir: Path, language: str = DEFAULT_LANGUAGE) -> List[Dict[str, Any]]:
+def _run_codeql_analysis(
+    source_root: Path, workdir: Path, language: str = DEFAULT_LANGUAGE, *, local_suite: Path | None = None,
+) -> List[Dict[str, Any]]:
     """Run CodeQL analysis for a source root and return parsed SARIF findings."""
     lang_config = get_language_config(language)
     codeql_bin = _find_codeql()
@@ -111,10 +113,10 @@ def _run_codeql_analysis(source_root: Path, workdir: Path, language: str = DEFAU
                 "database",
                 "analyze",
                 str(db_dir),
-                lang_config.codeql_queries,
+                str(local_suite) if local_suite else lang_config.codeql_queries,
                 "--format=sarif-latest",
                 f"--output={sarif_path}",
-                "--download",
+                *([] if local_suite else ["--download"]),
             ],
             "database analyze",
         )

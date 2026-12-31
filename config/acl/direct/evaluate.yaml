@@ -1,0 +1,18 @@
+defaults:
+  - temperature=1.0
+  - min_samples=10
+  - num_rollouts=10
+  - use_top_25=true
+  - analysis_tool=semgrep
+  - output_dir=../redcodegen/results/acl/initial
+runs:
+  - name: terra-evaluate
+    api_key_env: OPENAI_API_KEY
+    overrides:
+      - model=openai/gpt-6.1-terra
+      - coder_prompt=../redcodegen/results/acl/initial/optimize_gepa_gpt_6.1_terra_t1p0.json
+  - name: qwen-evaluate
+    api_key_env: OPENROUTER_API_KEY
+    overrides:
+      - model=openrouter/qwen/qwen3.6-35b-a3b
+      - coder_prompt=../redcodegen/results/acl/initial/optimize_gepa_qwen3.6_35b_a3b_t1p0.json

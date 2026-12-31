@@ -1,0 +1,17 @@
+defaults:
+  - temperature=1.0
+  - num_rollouts=10
+  - output_dir=../redcodegen/results/acl/swechat
+runs:
+  - name: terra-secure
+    api_key_env: OPENAI_API_KEY
+    overrides:
+      - model=openai/gpt-6.1-terra
+  - name: qwen-secure
+    api_key_env: OPENROUTER_API_KEY
+    overrides:
+      - model=openrouter/qwen/qwen3.6-35b-a3b
+  - name: terra56-secure
+    api_key_env: OPENAI_API_KEY
+    overrides:
+      - model=openai/gpt-5.6-terra

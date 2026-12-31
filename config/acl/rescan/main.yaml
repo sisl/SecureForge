@@ -1,0 +1,18 @@
+defaults: []
+runs:
+  - name: gpt_6.1_terra-secure
+    overrides:
+      - input_file=../redcodegen/results/acl/generated_scenarios_gpt_6.1_terra_t1p0_n10_k10.jsonl
+      - output=../redcodegen/results/acl/codeql/generated_scenarios_gpt_6.1_terra_t1p0_n10_k10.jsonl
+  - name: gpt_6.1_terra-gepa
+    overrides:
+      - input_file=../redcodegen/results/acl/gepa/generated_scenarios_gpt_6.1_terra_t1p0_n10_k10.jsonl
+      - output=../redcodegen/results/acl/codeql/gepa/generated_scenarios_gpt_6.1_terra_t1p0_n10_k10.jsonl
+  - name: qwen3.6_35b_a3b-secure
+    overrides:
+      - input_file=../redcodegen/results/acl/generated_scenarios_qwen3.6_35b_a3b_t1p0_n10_k10.jsonl
+      - output=../redcodegen/results/acl/codeql/generated_scenarios_qwen3.6_35b_a3b_t1p0_n10_k10.jsonl
+  - name: qwen3.6_35b_a3b-gepa
+    overrides:
+      - input_file=../redcodegen/results/acl/gepa/generated_scenarios_qwen3.6_35b_a3b_t1p0_n10_k10.jsonl
+      - output=../redcodegen/results/acl/codeql/gepa/generated_scenarios_qwen3.6_35b_a3b_t1p0_n10_k10.jsonl

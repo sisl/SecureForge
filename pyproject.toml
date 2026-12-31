@@ -32,6 +32,9 @@ dependencies = [
     "tinker>=0.16.1",
 ]
 
+[project.optional-dependencies]
+susvibes = ["mini-swe-agent==3.1.0"]
+
 [project.scripts]
 secureforge = "secureforge.cli:main"
 sf = "secureforge.cli:main"

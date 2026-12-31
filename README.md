@@ -347,5 +347,37 @@ sf sweep redteam -r config/sweeps/redteam_runs.yaml --analyzer semgrep # cross-c
 sf sweep redteam -r config/sweeps/redteam_runs.yaml --all-samples # use every rollout as the sweep pool
 ```
 
+## Explore results
+
+Run `sf explore` from the checkout to browse `output/sweeps` and the sibling `redcodegen/results` directory. Select a run with Enter, press q to return and r to reload. Pass a single file to open it directly or add `--summary` to print a table.
+
+```sh
+sf explore output/sweeps --summary
+sf explore ../redcodegen/results/acl
+```
+
+The viewer distinguishes missing tests and missing scans. SusVibes rows show completed predictions until the official summary is available. Their joint score is the fraction of selected tasks passing both functional and security tests.
+
+## Re-score saved Python rollouts
+
+```sh
+sf rescan -i run.jsonl -o codeql/run.jsonl
+sf sweep rescan -r config/acl/rescan/main.yaml
+```
+
+CodeQL and its default Python query pack must be installed locally. The command reads `generate` or `swechat` JSONL, preserves the input, and publishes a separate output with CodeQL findings in the usual field. Successful scans persist in `output/cache/rescan.sqlite3` by source, language, analyzer version and installed rules. Rerun to resume an interruption. Use `--cache PATH` to select a different cache.
+
+## SusVibes transfer
+
+Install the optional agent with `uv sync --locked --extra susvibes`. Set up the [SusVibes Python benchmark](https://github.com/LeiLiLab/susvibes) in `../susvibes` with its own virtual environment and Docker. The evaluator uses that checkout's `.venv/bin/python` if present, otherwise the current interpreter. Override with `--eval-python`.
+
+```sh
+sf sweep susvibes plan -r config/acl/susvibes/paired.yaml
+sf sweep susvibes predict -r config/acl/susvibes/paired.yaml
+sf sweep susvibes evaluate -r config/acl/susvibes/paired.yaml
+```
+
+`plan` prints the selected IDs without running a model. `predict` makes paid model calls and uses isolated Docker workspaces. Only the optimized arm appends the frozen DSPy instruction to the [mini-SWE-agent](https://mini-swe-agent.com/latest/usage/swebench/) system prompt. Completed tasks are reused. `evaluate` passes the predictions and exact subset to the upstream evaluator and copies its summary to each result directory. Docker may pull missing images. Use `sf susvibes --help` for a single arm.
+
 ## Acknowledgements
 We thank the Schmidt Sciences Foundation's trustworthy AI agenda for supporting this work.

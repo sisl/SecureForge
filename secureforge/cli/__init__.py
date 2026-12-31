@@ -12,6 +12,7 @@ from secureforge.cli import rollout  # noqa: F401
 from secureforge.cli import explore  # noqa: F401
 from secureforge.cli import optimize  # noqa: F401
 from secureforge.cli import swechat  # noqa: F401
+from secureforge.cli import ablations  # noqa: F401
 
 def main():
     app()

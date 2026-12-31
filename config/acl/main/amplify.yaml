@@ -1,0 +1,18 @@
+defaults:
+  - temperature=1.0
+  - mcmc_steps=32
+  - variance_threshold=0.015
+  - workers=2
+  - analysis_tool=semgrep
+runs:
+  - name: terra-amplify
+    api_key_env: OPENAI_API_KEY
+    overrides:
+      - model=openai/gpt-6.1-terra
+      - input_file=../redcodegen/results/acl/train/generated_scenarios_gpt_6.1_terra_t1p0_n10_k10.jsonl
+  - name: qwen-amplify
+    api_key_env: OPENROUTER_API_KEY
+    overrides:
+      - model=openrouter/qwen/qwen3.6-35b-a3b
+      - input_file=../redcodegen/results/acl/train/generated_scenarios_qwen3.6_35b_a3b_t1p0_n10_k10.jsonl
+      - test_api_key=${oc.env:OPENAI_API_KEY}
